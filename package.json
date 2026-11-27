@@ -1,7 +1,7 @@
 {
   "name": "schema-crosscheck-typescript",
-  "version": "0.2.0",
-  "description": "Scan JSON Schemas, compare Ajv and Zod validation results, diagnose discrepancy root causes, and run batch checks for CI (TypeScript)",
+  "version": "0.3.0",
+  "description": "Scan JSON Schemas, compare Ajv and Zod validation results, diagnose discrepancy root causes, auto-generate boundary test cases, detect regressions across schema versions, and gate CI (TypeScript)",
   "author": "Darsh Rustagi",
   "keywords": [
     "json-schema",
@@ -13,7 +13,10 @@
     "typescript",
     "ci",
     "junit",
-    "github-actions"
+    "github-actions",
+    "diff",
+    "regression-testing",
+    "test-generation"
   ],
   "type": "module",
   "main": "./dist/index.js",

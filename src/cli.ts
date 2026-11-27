@@ -1,21 +1,36 @@
 #!/usr/bin/env node
-import { readFile, readdir, stat } from "node:fs/promises";
+import { readFile, writeFile, readdir, stat } from "node:fs/promises";
+import { watch } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { checkSchema, type JsonSchema, type SchemaIssue } from "./check.js";
-import { compareSchema, type CompareReport, type MismatchResult } from "./compare.js";
+import { compareSchema, type CompareReport, type InputCase, type MismatchResult } from "./compare.js";
+import { generateCases, type GeneratedCase } from "./generate.js";
+import { diffSchemas, type DiffResult } from "./diff.js";
 
 const usage = `schema-crosscheck-typescript — scan and compare JSON Schema validation
 
 Usage:
   schema-crosscheck-typescript check <file-or-directory> --target <name> --unsupported <keywords> [options]
   schema-crosscheck-typescript compare <schema.json|directory> [cases.json] [options]
+  schema-crosscheck-typescript generate <schema.json> [--out <cases.json>] [--count <n>]
+  schema-crosscheck-typescript diff <old-schema.json> <new-schema.json> [cases.json] [options]
+
+Commands:
+  check       Scan schemas for keywords not supported by target validator
+  compare     Crosscheck validation outcomes between Ajv and Zod
+  generate    Auto-generate valid and boundary-testing cases from a schema
+  diff        Compare validator agreement across two schema versions (regression gate)
 
 Options:
-  --target <name>                 Target validator name (check)
-  --unsupported <keywords>        Comma-separated keyword names (check)
+  --target <name>                   Target validator name (check)
+  --unsupported <keywords>          Comma-separated keyword names (check)
   --format <text|json|junit|github> Output format (default: text)
-  --strict                        In batch compare, error if a schema lacks a cases file
-  --help, -h                      Show this help
+  --generate                        Auto-generate test cases if no cases file is provided
+  --strict                          In batch compare, error if a schema lacks a cases file
+  --out <file>                      Output file for generate command
+  --count <n>                       Number of cases to generate (default: 25)
+  --watch, -w                       Watch files for changes and re-run automatically
+  --help, -h                        Show this help
 
 Exit codes: 0 success/no findings, 1 warnings or mismatches, 2 execution error.
 `;
@@ -24,12 +39,16 @@ export type CliFormat = "text" | "json" | "junit" | "github";
 
 export interface CliOptions {
   help: boolean;
-  command?: "check" | "compare";
+  command?: "check" | "compare" | "generate" | "diff";
   positional?: string[];
   format?: CliFormat;
   target?: string;
   unsupportedKeywords?: string[];
   strict?: boolean;
+  generate?: boolean;
+  outFile?: string;
+  count?: number;
+  watch?: boolean;
 }
 
 function escapeXml(unsafe: unknown): string {
@@ -44,32 +63,42 @@ function escapeXml(unsafe: unknown): string {
 function parseArgs(args: string[]): CliOptions {
   if (args.length === 0 || args.includes("--help") || args.includes("-h")) return { help: true };
   const command = args[0];
-  if (command !== "check" && command !== "compare") throw new Error(`Unknown command: ${command}`);
+  if (command !== "check" && command !== "compare" && command !== "generate" && command !== "diff") {
+    throw new Error(`Unknown command: ${command}`);
+  }
   const positional: string[] = [];
-  const options = {
+  const options: CliOptions = {
+    help: false,
+    command,
+    positional,
     format: "text" as CliFormat,
     target: "",
     unsupportedKeywords: [] as string[],
-    strict: false
+    strict: false,
+    generate: false,
+    outFile: "",
+    count: 25,
+    watch: false
   };
 
   for (let i = 1; i < args.length; i++) {
     const arg = args[i]!;
-    if (["--format", "--target", "--unsupported"].includes(arg)) {
+    if (["--format", "--target", "--unsupported", "--out", "--count"].includes(arg)) {
       const value = args[++i];
       if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
-      if (arg === "--format") {
-        if (!["text", "json", "junit", "github"].includes(value)) {
-          throw new Error('Format must be "text", "json", "junit", or "github".');
-        }
-        options.format = value as CliFormat;
-      }
+      if (arg === "--format") options.format = value as CliFormat;
       if (arg === "--target") options.target = value;
       if (arg === "--unsupported") {
-        options.unsupportedKeywords.push(...value.split(",").map((v) => v.trim()).filter(Boolean));
+        options.unsupportedKeywords!.push(...value.split(",").map((v) => v.trim()).filter(Boolean));
       }
+      if (arg === "--out") options.outFile = value;
+      if (arg === "--count") options.count = parseInt(value, 10);
     } else if (arg === "--strict") {
       options.strict = true;
+    } else if (arg === "--generate") {
+      options.generate = true;
+    } else if (arg === "--watch" || arg === "-w") {
+      options.watch = true;
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown option: ${arg}`);
     } else {
@@ -77,16 +106,27 @@ function parseArgs(args: string[]): CliOptions {
     }
   }
 
+  if (!["text", "json", "junit", "github"].includes(options.format!)) {
+    throw new Error('Format must be "text", "json", "junit", or "github".');
+  }
+
   if (command === "check") {
     if (positional.length !== 1) throw new Error("check requires exactly one file or directory.");
-    if (!options.target.trim()) throw new Error("check requires --target <name>.");
-    if (!options.unsupportedKeywords.length) throw new Error("check requires --unsupported <keywords>.");
+    if (!options.target?.trim()) throw new Error("check requires --target <name>.");
+    if (!options.unsupportedKeywords?.length) throw new Error("check requires --unsupported <keywords>.");
+  } else if (command === "generate") {
+    if (positional.length !== 1) throw new Error("generate requires a schema file.");
+  } else if (command === "diff") {
+    if (positional.length < 2 || positional.length > 3) {
+      throw new Error("diff requires <old-schema.json> and <new-schema.json> and an optional [cases.json].");
+    }
   } else {
     if (positional.length < 1 || positional.length > 2) {
       throw new Error("compare requires a schema file (or directory) and an optional cases file.");
     }
   }
-  return { help: false, command, positional, ...options };
+
+  return options;
 }
 
 async function readJson(path: string): Promise<unknown> {
@@ -122,15 +162,15 @@ async function findSchemas(path: string): Promise<string[]> {
 
 interface ComparePair {
   schemaPath: string;
-  casesPath: string;
+  casesPath: string | null;
+  generated: boolean;
 }
 
-interface PairsScanResult {
-  pairs: ComparePair[];
-  unpaired: string[];
-}
-
-async function findComparePairs(targetPath: string, explicitCasesPath?: string): Promise<PairsScanResult> {
+async function findComparePairs(
+  targetPath: string,
+  explicitCasesPath?: string,
+  allowGenerate = false
+): Promise<ComparePair[] | { pairs: ComparePair[]; unpaired: string[] }> {
   const info = await stat(targetPath);
   if (info.isFile()) {
     let casesPath = explicitCasesPath;
@@ -146,15 +186,16 @@ async function findComparePairs(targetPath: string, explicitCasesPath?: string):
         try {
           const s2 = await stat(candidate2);
           if (s2.isFile()) casesPath = candidate2;
-        } catch {
-          // not found
-        }
+        } catch {}
       }
     }
     if (!casesPath) {
+      if (allowGenerate) {
+        return [{ schemaPath: targetPath, casesPath: null, generated: true }];
+      }
       throw new Error(`No cases file provided or automatically found for ${targetPath}`);
     }
-    return { pairs: [{ schemaPath: targetPath, casesPath }], unpaired: [] };
+    return [{ schemaPath: targetPath, casesPath, generated: false }];
   }
 
   if (!info.isDirectory()) throw new Error(`Not a file or directory: ${targetPath}`);
@@ -172,20 +213,20 @@ async function findComparePairs(targetPath: string, explicitCasesPath?: string):
     try {
       const cs = await stat(candidate);
       if (cs.isFile()) {
-        pairs.push({ schemaPath: full, casesPath: candidate });
+        pairs.push({ schemaPath: full, casesPath: candidate, generated: false });
         continue;
       }
     } catch {}
-    unpaired.push(full);
+    if (allowGenerate) {
+      pairs.push({ schemaPath: full, casesPath: null, generated: true });
+    } else {
+      unpaired.push(full);
+    }
   }
   return { pairs, unpaired };
 }
 
-function formatJunitCheck(
-  filesScanned: number,
-  issues: Array<SchemaIssue & { file: string }>,
-  errors: Array<{ file: string; message: string }>
-): string {
+function formatJunitCheck(filesScanned: number, issues: Array<SchemaIssue & { file: string }>, errors: Array<{ file: string; message: string }>): string {
   let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
   xml += `<testsuites name="schema-crosscheck-check" tests="${filesScanned}" failures="${issues.length}" errors="${errors.length}">\n`;
   xml += `  <testsuite name="check" tests="${filesScanned}" failures="${issues.length}" errors="${errors.length}">\n`;
@@ -210,11 +251,7 @@ function formatJunitCheck(
   return xml;
 }
 
-function formatGithubCheck(
-  filesScanned: number,
-  issues: Array<SchemaIssue & { file: string }>,
-  errors: Array<{ file: string; message: string }>
-): string {
+function formatGithubCheck(filesScanned: number, issues: Array<SchemaIssue & { file: string }>, errors: Array<{ file: string; message: string }>): string {
   const lines: string[] = [];
   for (const issue of issues) {
     lines.push(`::warning file=${issue.file},title=Unsupported Keyword ${issue.keyword}::${issue.message} at ${issue.path}`);
@@ -237,10 +274,7 @@ async function runCheck(options: CliOptions): Promise<number> {
         issues.push({ file: relative(process.cwd(), file), ...issue });
       }
     } catch (error) {
-      errors.push({
-        file: relative(process.cwd(), file),
-        message: error instanceof Error ? error.message : String(error)
-      });
+      errors.push({ file: relative(process.cwd(), file), message: error instanceof Error ? error.message : String(error) });
     }
   }
   const result = { filesScanned: files.length, issues, errors };
@@ -258,15 +292,15 @@ async function runCheck(options: CliOptions): Promise<number> {
   return errors.length ? 2 : issues.length ? 1 : 0;
 }
 
-interface CompareReportItem {
+interface CompareItem {
   schemaPath: string;
-  casesPath: string;
+  casesPath: string | null;
   schemaRel: string;
   casesRel: string;
   report: CompareReport;
 }
 
-function formatJunitCompare(items: CompareReportItem[]): string {
+function formatJunitCompare(items: CompareItem[]): string {
   let totalInputs = 0;
   let totalMismatches = 0;
   let totalErrors = 0;
@@ -293,10 +327,12 @@ function formatJunitCompare(items: CompareReportItem[]): string {
       for (const res of report.results) {
         xml += `    <testcase classname="${suiteName}" name="${escapeXml(res.name)}">\n`;
         if (!res.agrees) {
-          const mismatch = (report.mismatches.find((m) => m.index === res.index) || res) as MismatchResult;
-          xml += `      <failure message="Validation mismatch: Ajv=${res.ajv.accepts} vs Zod=${res.zod.accepts} [${escapeXml(mismatch.category || mismatch.classification)}]" type="${escapeXml(mismatch.category || mismatch.classification)}">\n`;
-          xml += `Category: ${escapeXml(mismatch.category || mismatch.classification)}\n`;
-          xml += `Explanation: ${escapeXml(mismatch.explanation || "")}\n`;
+          const mismatch = report.mismatches.find((m) => m.index === res.index) || res as MismatchResult;
+          const cat = ("category" in mismatch ? mismatch.category : "observed-mismatch") || "observed-mismatch";
+          const exp = ("explanation" in mismatch ? mismatch.explanation : "") || "";
+          xml += `      <failure message="Validation mismatch: Ajv=${res.ajv.accepts} vs Zod=${res.zod.accepts} [${escapeXml(cat)}]" type="${escapeXml(cat)}">\n`;
+          xml += `Category: ${escapeXml(cat)}\n`;
+          xml += `Explanation: ${escapeXml(exp)}\n`;
           xml += `Input: ${escapeXml(JSON.stringify(res.input))}\n`;
           xml += `Ajv: accepts=${res.ajv.accepts}, errors=${escapeXml(JSON.stringify(res.ajv.errors))}\n`;
           xml += `Zod: accepts=${res.zod.accepts}, errors=${escapeXml(JSON.stringify(res.zod.errors))}\n`;
@@ -311,7 +347,7 @@ function formatJunitCompare(items: CompareReportItem[]): string {
   return xml;
 }
 
-function formatGithubCompare(items: CompareReportItem[]): string {
+function formatGithubCompare(items: CompareItem[]): string {
   const lines: string[] = [];
   let totalInputs = 0;
   let totalMismatches = 0;
@@ -323,7 +359,7 @@ function formatGithubCompare(items: CompareReportItem[]): string {
       totalInputs += report.totalInputs;
       totalMismatches += report.mismatchCount;
       for (const mismatch of report.mismatches) {
-        lines.push(`::error file=${schemaRel},title=Validation Mismatch [${mismatch.category || mismatch.classification}]::${mismatch.name} (input ${mismatch.index}): Ajv=${mismatch.ajv.accepts ? "accept" : "reject"} vs Zod=${mismatch.zod.accepts ? "accept" : "reject"}. ${mismatch.explanation || ""}`);
+        lines.push(`::error file=${schemaRel},title=Validation Mismatch [${mismatch.category}]::${mismatch.name} (input ${mismatch.index}): Ajv=${mismatch.ajv.accepts ? "accept" : "reject"} vs Zod=${mismatch.zod.accepts ? "accept" : "reject"}. ${mismatch.explanation}`);
       }
     }
   }
@@ -333,17 +369,18 @@ function formatGithubCompare(items: CompareReportItem[]): string {
 
 async function runCompare(options: CliOptions): Promise<number> {
   const targetPath = resolve(options.positional![0]!);
-  const explicitCasesPath = options.positional![1] ? resolve(options.positional![1]!) : undefined;
+  const explicitCasesPath = options.positional![1] ? resolve(options.positional![1]) : undefined;
 
-  let pairsResult: PairsScanResult;
+  let pairsResult: ComparePair[] | { pairs: ComparePair[]; unpaired: string[] };
   try {
-    pairsResult = await findComparePairs(targetPath, explicitCasesPath);
+    pairsResult = await findComparePairs(targetPath, explicitCasesPath, options.generate);
   } catch (error) {
     console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
     return 2;
   }
 
-  const { pairs, unpaired } = pairsResult;
+  const pairs = Array.isArray(pairsResult) ? pairsResult : pairsResult.pairs;
+  const unpaired = Array.isArray(pairsResult) ? [] : pairsResult.unpaired;
 
   if (options.strict && unpaired.length > 0) {
     for (const file of unpaired) {
@@ -357,31 +394,35 @@ async function runCompare(options: CliOptions): Promise<number> {
     return 2;
   }
 
-  const items: CompareReportItem[] = [];
+  const items: CompareItem[] = [];
   let hasExecutionError = false;
   let hasMismatches = false;
 
   for (const pair of pairs) {
     const schemaRel = relative(process.cwd(), pair.schemaPath);
-    const casesRel = relative(process.cwd(), pair.casesPath);
+    const casesRel = pair.casesPath ? relative(process.cwd(), pair.casesPath) : "(auto-generated cases)";
     let schema: unknown;
     let cases: unknown;
     try {
       schema = await readJson(pair.schemaPath);
-      cases = await readJson(pair.casesPath);
+      if (pair.casesPath) {
+        cases = await readJson(pair.casesPath);
+      } else {
+        cases = generateCases(schema as JsonSchema, { maxCases: options.count });
+      }
     } catch (error) {
-      console.error(`Error reading ${pair.schemaPath} or ${pair.casesPath}: ${error instanceof Error ? error.message : String(error)}`);
+      console.error(`Error reading ${pair.schemaPath}: ${error instanceof Error ? error.message : String(error)}`);
       hasExecutionError = true;
       continue;
     }
 
     if (!Array.isArray(cases) || cases.length === 0) {
-      console.error(`Error: Cases file ${casesRel} must contain a non-empty JSON array.`);
+      console.error(`Error: Cases for ${schemaRel} must contain a non-empty array.`);
       hasExecutionError = true;
       continue;
     }
 
-    const report = compareSchema(schema as JsonSchema, cases);
+    const report = compareSchema(schema as JsonSchema, cases as InputCase[]);
     if (!report.conversionSucceeded) {
       hasExecutionError = true;
     } else if (report.mismatchCount > 0) {
@@ -397,8 +438,8 @@ async function runCompare(options: CliOptions): Promise<number> {
   const isBatch = items.length > 1 || !options.positional![1];
 
   if (options.format === "json") {
-    if (!isBatch && items.length === 1 && items[0]) {
-      console.log(JSON.stringify(items[0].report, null, 2));
+    if (!isBatch && items.length === 1) {
+      console.log(JSON.stringify(items[0]!.report, null, 2));
     } else {
       const summary = {
         batch: true,
@@ -419,6 +460,7 @@ async function runCompare(options: CliOptions): Promise<number> {
   } else if (options.format === "github") {
     console.log(formatGithubCompare(items));
   } else {
+    // text format
     for (const item of items) {
       const { report, schemaRel, casesRel } = item;
       if (isBatch) console.log(`\n=== ${schemaRel} (cases: ${casesRel}) ===`);
@@ -455,12 +497,183 @@ async function runCompare(options: CliOptions): Promise<number> {
   return hasMismatches ? 1 : 0;
 }
 
+async function runGenerate(options: CliOptions): Promise<number> {
+  const schemaPath = resolve(options.positional![0]!);
+  let schema: unknown;
+  try {
+    schema = await readJson(schemaPath);
+  } catch (error) {
+    console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    return 2;
+  }
+
+  const cases = generateCases(schema as JsonSchema, { maxCases: options.count });
+  const formatted = JSON.stringify(cases, null, 2);
+
+  if (options.outFile) {
+    const outPath = resolve(options.outFile);
+    await writeFile(outPath, formatted + "\n", "utf8");
+    console.log(`Generated ${cases.length} test cases written to ${relative(process.cwd(), outPath)}`);
+  } else {
+    console.log(formatted);
+  }
+  return 0;
+}
+
+function formatJunitDiff(oldRel: string, newRel: string, diff: DiffResult): string {
+  const totalTests = diff.totalInputs || 1;
+  const failures = diff.regressionCount;
+  let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
+  xml += `<testsuites name="schema-crosscheck-diff" tests="${totalTests}" failures="${failures}" errors="${diff.diffSucceeded ? 0 : 1}">\n`;
+  xml += `  <testsuite name="${escapeXml(newRel)}" tests="${totalTests}" failures="${failures}">\n`;
+  for (const reg of diff.regressions) {
+    xml += `    <testcase classname="${escapeXml(newRel)}" name="${escapeXml(reg.name)}">\n`;
+    xml += `      <failure message="Regression: ${escapeXml(reg.category)}" type="ValidationRegression">\n`;
+    xml += `Old: agrees=${reg.old?.agrees} (Ajv=${reg.old?.ajv}, Zod=${reg.old?.zod})\n`;
+    xml += `New: agrees=${reg.new.agrees} (Ajv=${reg.new.ajv}, Zod=${reg.new.zod})\n`;
+    xml += `Explanation: ${escapeXml(reg.explanation)}\n`;
+    xml += `Input: ${escapeXml(JSON.stringify(reg.input))}\n`;
+    xml += `      </failure>\n`;
+    xml += `    </testcase>\n`;
+  }
+  if (failures === 0) {
+    xml += `    <testcase classname="${escapeXml(newRel)}" name="no-regressions" />\n`;
+  }
+  xml += `  </testsuite>\n</testsuites>`;
+  return xml;
+}
+
+function formatGithubDiff(oldRel: string, newRel: string, diff: DiffResult): string {
+  const lines: string[] = [];
+  for (const reg of diff.regressions) {
+    lines.push(`::error file=${newRel},title=Validator Regression [${reg.category}]::${reg.name}: Old schema agreed, but new schema diverged (Ajv=${reg.new.ajv ? "accept" : "reject"} vs Zod=${reg.new.zod ? "accept" : "reject"}). ${reg.explanation}`);
+  }
+  for (const res of diff.resolutions) {
+    lines.push(`::notice file=${newRel},title=Discrepancy Resolved::${res.name}: Previously diverged, now agrees across validators.`);
+  }
+  lines.push(`Diff comparison complete: ${diff.regressionCount} regression(s), ${diff.resolutionCount} resolution(s), ${diff.stableAgreementCount} stable agreement(s).`);
+  return lines.join("\n");
+}
+
+async function runDiff(options: CliOptions): Promise<number> {
+  const oldPath = resolve(options.positional![0]!);
+  const newPath = resolve(options.positional![1]!);
+  const casesPath = options.positional![2] ? resolve(options.positional![2]) : null;
+
+  let oldSchema: unknown;
+  let newSchema: unknown;
+  let cases: unknown = null;
+
+  try {
+    oldSchema = await readJson(oldPath);
+    newSchema = await readJson(newPath);
+    if (casesPath) cases = await readJson(casesPath);
+  } catch (error) {
+    console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    return 2;
+  }
+
+  const diff = diffSchemas(
+    oldSchema as JsonSchema,
+    newSchema as JsonSchema,
+    cases as InputCase[] | null
+  );
+
+  if (!diff.diffSucceeded) {
+    console.error(`Diff failed: ${diff.error?.message}`);
+    return 2;
+  }
+
+  const oldRel = relative(process.cwd(), oldPath);
+  const newRel = relative(process.cwd(), newPath);
+
+  if (options.format === "json") {
+    console.log(JSON.stringify(diff, null, 2));
+  } else if (options.format === "junit") {
+    console.log(formatJunitDiff(oldRel, newRel, diff));
+  } else if (options.format === "github") {
+    console.log(formatGithubDiff(oldRel, newRel, diff));
+  } else {
+    console.log(`Schema Diff: ${oldRel} -> ${newRel}`);
+    if (diff.structuralDiff.length > 0) {
+      console.log("\nStructural Changes:");
+      for (const d of diff.structuralDiff) console.log(`  * ${d}`);
+    } else {
+      console.log("\nNo top-level structural changes detected.");
+    }
+
+    console.log(`\nTested ${diff.totalInputs} input cases:`);
+    console.log(`  * Regressions (New Disagreements): ${diff.regressionCount}`);
+    console.log(`  * Resolutions (Fixed Disagreements): ${diff.resolutionCount}`);
+    console.log(`  * Persistent Disagreements:        ${diff.persistentMismatchCount}`);
+    console.log(`  * Behavior Changes (Both Agreed):  ${diff.behaviorChangeCount}`);
+    console.log(`  * Stable Agreements:               ${diff.stableAgreementCount}`);
+
+    if (diff.regressions.length > 0) {
+      console.log("\n🚨 REGRESSIONS (Validator Disagreements Introduced):");
+      for (const reg of diff.regressions) {
+        console.log(`\n  ${reg.name} [${reg.category}]`);
+        console.log(`    Input: ${JSON.stringify(reg.input)}`);
+        console.log(`    Old: Ajv=${reg.old?.ajv} Zod=${reg.old?.zod} (agrees: ${reg.old?.agrees})`);
+        console.log(`    New: Ajv=${reg.new.ajv} Zod=${reg.new.zod} (agrees: ${reg.new.agrees})`);
+        console.log(`    Diagnosis: ${reg.explanation}`);
+      }
+    }
+
+    if (diff.resolutions.length > 0) {
+      console.log("\n✅ RESOLUTIONS (Disagreements Fixed):");
+      for (const res of diff.resolutions) {
+        console.log(`  * ${res.name}: Old disagreed, now both ${res.new.ajv ? "accept" : "reject"}`);
+      }
+    }
+  }
+
+  return diff.hasRegressions ? 1 : 0;
+}
+
+async function executeCommand(options: CliOptions): Promise<number> {
+  if (options.command === "check") return await runCheck(options);
+  if (options.command === "compare") return await runCompare(options);
+  if (options.command === "generate") return await runGenerate(options);
+  if (options.command === "diff") return await runDiff(options);
+  return 0;
+}
+
+function startWatcher(options: CliOptions, watchTargets: string[]): void {
+  console.log(`\n[watch] Watching ${watchTargets.length} target(s) for changes... Press Ctrl+C to stop.`);
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let isRunning = false;
+
+  for (const target of watchTargets) {
+    try {
+      watch(target, { recursive: true }, (eventType, filename) => {
+        if (filename && (filename.startsWith(".") || filename.includes("node_modules"))) return;
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(async () => {
+          if (isRunning) return;
+          isRunning = true;
+          console.log(`\n[watch] Detected change in ${filename || target}. Re-running...`);
+          try {
+            await executeCommand(options);
+          } catch (e) {
+            console.error(`[watch] Error: ${e instanceof Error ? e.message : String(e)}`);
+          } finally {
+            isRunning = false;
+          }
+        }, 150);
+      });
+    } catch (e) {
+      // Ignore unsupported watch targets
+    }
+  }
+}
+
 async function main(): Promise<void> {
   let options: CliOptions;
   try {
     options = parseArgs(process.argv.slice(2));
   } catch (error) {
-    console.error(`Error: ${error instanceof Error ? error.message : String(error)}\n\n${usage}`);
+    console.error(`Error: ${error instanceof Error ? error.message : String(error)}\\n\\n${usage}`);
     process.exitCode = 2;
     return;
   }
@@ -469,7 +682,13 @@ async function main(): Promise<void> {
     return;
   }
   try {
-    process.exitCode = options.command === "check" ? await runCheck(options) : await runCompare(options);
+    const exitCode = await executeCommand(options);
+    process.exitCode = exitCode;
+
+    if (options.watch && options.positional) {
+      const targets = options.positional.map((p) => resolve(p));
+      startWatcher(options, targets);
+    }
   } catch (error) {
     console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 2;

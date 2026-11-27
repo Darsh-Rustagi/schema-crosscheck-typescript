@@ -4,6 +4,7 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import * as z from "zod";
 import { createRequire } from "node:module";
 import { JsonSchema, visitSchemas } from "./check.js";
+import { analyzeFormats, findSchemaFormats, getFormatInfo, type FormatAnalysis } from "./formats.js";
 
 const require = createRequire(import.meta.url);
 
@@ -16,6 +17,8 @@ try {
 } catch {
   // ajv-formats optional peer dependency not installed
 }
+
+export { findSchemaFormats };
 
 export interface NamedInput {
   name?: string;
@@ -93,39 +96,33 @@ export interface CompareReport {
   mismatches: MismatchResult[];
   unsupportedFeatures?: UnsupportedFeature[] | undefined;
   formatNotices?: FormatNotices | undefined;
+  formatAnalysis?: FormatAnalysis | undefined;
   conversionError?: { stage: "ajv-compilation" | "zod-conversion"; message: string } | undefined;
 }
 
 interface NormalizedInput { index: number; name: string; input: unknown }
 
-export function findSchemaFormats(schema: JsonSchema): string[] {
-  const formats = new Set<string>();
-  visitSchemas(schema, (current) => {
-    if (typeof current["format"] === "string" && (current["format"] as string).length > 0) {
-      formats.add(current["format"] as string);
-    }
-  });
-  return Array.from(formats);
-}
-
 function createAjv(
   schema: JsonSchema,
   options: CompareOptions = {}
 ): { validator: { compile(schema: never): ValidateFunction }; ajvFormatsLoaded: boolean } {
-  const dialect = schema && typeof schema === "object" ? (schema as Record<string, unknown>)["$schema"] : "";
+  const dialect = schema && typeof schema === "object" ? String((schema as Record<string, unknown>)["$schema"] || "") : "";
   const ajvOptions = {
     allErrors: true,
     strict: false,
     strictFormats: false,
     ...(options.ajvOptions || {})
   };
+
   let validator: { compile(schema: never): ValidateFunction };
-  if (typeof dialect === "string" && dialect.includes("2020-12")) validator = new Ajv2020(ajvOptions);
-  else if (typeof dialect === "string" && dialect.includes("2019-09")) validator = new Ajv2019(ajvOptions);
-  else if (!dialect || (typeof dialect === "string" && (dialect.includes("draft-07") || dialect.includes("draft/7")))) {
-    validator = new AjvDraft7(ajvOptions);
+  if (typeof dialect === "string" && dialect.includes("2020-12")) {
+    validator = new Ajv2020(ajvOptions) as unknown as { compile(schema: never): ValidateFunction };
+  } else if (typeof dialect === "string" && dialect.includes("2019-09")) {
+    validator = new Ajv2019(ajvOptions) as unknown as { compile(schema: never): ValidateFunction };
+  } else if (!dialect || dialect.includes("draft-07") || dialect.includes("draft/7")) {
+    validator = new AjvDraft7(ajvOptions) as unknown as { compile(schema: never): ValidateFunction };
   } else {
-    throw new Error(`Unsupported JSON Schema dialect: ${String(dialect)}`);
+    throw new Error(`Unsupported JSON Schema dialect: ${dialect}`);
   }
 
   let ajvFormatsLoaded = false;
@@ -137,35 +134,28 @@ function createAjv(
       ajvFormatsLoaded = false;
     }
   }
+
   return { validator, ajvFormatsLoaded };
 }
 
-function normalizeCases(inputs: unknown): NormalizedInput[] {
+function normalizeCases(inputs: InputCase[]): NormalizedInput[] {
   if (!Array.isArray(inputs) || inputs.length === 0) {
     throw new TypeError("inputs must be a non-empty array.");
   }
-  return inputs.map((item: unknown, index: number) => {
+  return inputs.map((item, index) => {
     if (item && typeof item === "object" && !Array.isArray(item) && Object.hasOwn(item, "input")) {
-      const named = item as Record<string, unknown>;
-      if (named["name"] !== undefined && typeof named["name"] !== "string") {
+      const named = item as NamedInput;
+      if (named.name !== undefined && typeof named.name !== "string") {
         throw new TypeError(`inputs[${index}].name must be a string.`);
       }
-      return { index, name: (named["name"] as string | undefined) ?? `input ${index + 1}`, input: named["input"] };
+      return { index, name: named.name ?? `input ${index + 1}`, input: named.input };
     }
     return { index, name: `input ${index + 1}`, input: item };
   });
 }
 
-function emptyFailure(cases: NormalizedInput[], stage: "ajv-compilation" | "zod-conversion", error: unknown): CompareReport {
-  return {
-    conversionSucceeded: false,
-    totalInputs: cases.length,
-    agreements: 0,
-    mismatchCount: 0,
-    results: [],
-    mismatches: [],
-    conversionError: { stage, message: error instanceof Error ? error.message : String(error) }
-  };
+function summarizeZodError(error: z.ZodError): ValidationError[] {
+  return error.issues.map(({ code, path, message }) => ({ code, path, message }));
 }
 
 export function classifyMismatch(params: {
@@ -178,7 +168,7 @@ export function classifyMismatch(params: {
 }): { classification: MismatchClassification; category: MismatchCategory; explanation: string } {
   const { schema, input, ajv, zod, unsupportedFeatures = [], formatsFound = [] } = params;
 
-  if (unsupportedFeatures.length > 0) {
+  if (unsupportedFeatures && unsupportedFeatures.length > 0) {
     return {
       classification: "unsupported-feature",
       category: "unsupported-feature",
@@ -187,27 +177,30 @@ export function classifyMismatch(params: {
   }
 
   // 1. Semantic format check
-  if (formatsFound.length > 0) {
+  if (formatsFound && formatsFound.length > 0) {
     const hasAjvFormatError = ajv?.errors?.some((e) => e.keyword === "format");
-    const hasZodFormatError = zod?.errors?.some(
-      (e) =>
-        e.code === "invalid_string" ||
-        /email|uuid|url|datetime|date|time|regex|ip/i.test(e.message || "")
+    const hasZodFormatError = zod?.errors?.some((e) =>
+      e.code === "invalid_string" ||
+      /email|uuid|url|datetime|date|time|regex|ip|base64/i.test(e.message || "")
     );
     if (hasAjvFormatError || hasZodFormatError || (ajv?.accepts !== zod?.accepts)) {
       const fmtList = formatsFound.join(", ");
+      const formatDetails = formatsFound
+        .map((f) => {
+          const info = getFormatInfo(f);
+          return `${f} (Zod: ${info.zodSupport}, Ajv default: ${info.ajvDefault})`;
+        })
+        .join("; ");
       return {
         classification: "format-keyword",
         category: "format-keyword",
-        explanation: `Schema specifies format(s) [${fmtList}]. In Ajv v8, formats are ignored unless 'ajv-formats' is loaded, whereas Zod can enforce semantic formats natively.`
+        explanation: `Schema specifies format(s) [${fmtList}]. In Ajv v8, formats are ignored unless 'ajv-formats' is loaded, whereas Zod can enforce semantic formats natively. Details: ${formatDetails}.`
       };
     }
   }
 
   // 2. Additional properties divergence
-  const hasAjvAddPropError = ajv?.errors?.some(
-    (e) => e.keyword === "additionalProperties" || e.keyword === "unevaluatedProperties"
-  );
+  const hasAjvAddPropError = ajv?.errors?.some((e) => e.keyword === "additionalProperties" || e.keyword === "unevaluatedProperties");
   const isObject = input !== null && typeof input === "object" && !Array.isArray(input);
   if (hasAjvAddPropError) {
     return {
@@ -216,20 +209,16 @@ export function classifyMismatch(params: {
       explanation: "Ajv rejected input due to unrecognized properties under 'additionalProperties: false', while Zod handles unrecognized properties differently."
     };
   }
-  if (isObject && typeof schema === "object" && schema !== null && "properties" in schema) {
-    const schemaObj = schema as Record<string, unknown>;
-    const properties = schemaObj["properties"] as Record<string, unknown> | undefined;
-    if (properties) {
-      const definedKeys = new Set(Object.keys(properties));
-      const inputKeys = Object.keys(input as object);
-      const extraKeys = inputKeys.filter((k) => !definedKeys.has(k));
-      if (extraKeys.length > 0) {
-        return {
-          classification: "additional-properties",
-          category: "additional-properties",
-          explanation: `Input contains properties not defined in schema (${extraKeys.join(", ")}). JSON Schema permits extra properties by default, whereas Zod .object() strips them unless passthrough() or strict() is configured.`
-        };
-      }
+  if (isObject && schema && typeof schema === "object" && "properties" in schema && schema.properties) {
+    const definedKeys = new Set(Object.keys(schema.properties as Record<string, unknown>));
+    const inputKeys = Object.keys(input as Record<string, unknown>);
+    const extraKeys = inputKeys.filter((k) => !definedKeys.has(k));
+    if (extraKeys.length > 0) {
+      return {
+        classification: "additional-properties",
+        category: "additional-properties",
+        explanation: `Input contains properties not defined in schema (${extraKeys.join(", ")}). JSON Schema permits extra properties by default, whereas Zod .object() strips them unless passthrough() or strict() is configured.`
+      };
     }
   }
 
@@ -272,8 +261,33 @@ export function classifyMismatch(params: {
   };
 }
 
-export function compareSchema(schema: JsonSchema, inputs: unknown, options: CompareOptions = {}): CompareReport {
-  if (!(typeof schema === "boolean" || (typeof schema === "object" && schema !== null && !Array.isArray(schema)))) {
+function failureReport(
+  totalInputs: number,
+  stage: "ajv-compilation" | "zod-conversion",
+  error: unknown
+): CompareReport {
+  return {
+    conversionSucceeded: false,
+    totalInputs,
+    agreements: 0,
+    mismatchCount: 0,
+    results: [],
+    mismatches: [],
+    conversionError: { stage, message: error instanceof Error ? error.message : String(error) }
+  };
+}
+
+export function compareSchema(
+  schema: JsonSchema,
+  inputs: InputCase[],
+  options: CompareOptions = {}
+): CompareReport {
+  if (
+    !(
+      typeof schema === "boolean" ||
+      (typeof schema === "object" && schema !== null && !Array.isArray(schema))
+    )
+  ) {
     throw new TypeError("Schema must be a JSON Schema object or boolean.");
   }
   if (options === null || typeof options !== "object" || Array.isArray(options)) {
@@ -281,7 +295,7 @@ export function compareSchema(schema: JsonSchema, inputs: unknown, options: Comp
   }
   const cases = normalizeCases(inputs);
   let validate: ValidateFunction;
-  let zodSchema: z.ZodType;
+  let zodSchema: z.ZodTypeAny;
   let validatorSetup: { validator: { compile(schema: never): ValidateFunction }; ajvFormatsLoaded: boolean };
 
   const formatsFound = typeof schema === "object" && schema !== null ? findSchemaFormats(schema) : [];
@@ -290,12 +304,13 @@ export function compareSchema(schema: JsonSchema, inputs: unknown, options: Comp
     validatorSetup = createAjv(schema, options);
     validate = validatorSetup.validator.compile(schema as never);
   } catch (error) {
-    return emptyFailure(cases, "ajv-compilation", error);
+    return failureReport(cases.length, "ajv-compilation", error);
   }
+
   try {
-    zodSchema = z.fromJSONSchema(schema as never, (options.zod ?? {}) as never);
+    zodSchema = z.fromJSONSchema(schema, options.zod ?? {});
   } catch (error) {
-    return emptyFailure(cases, "zod-conversion", error);
+    return failureReport(cases.length, "zod-conversion", error);
   }
 
   const unsupportedFeatures: UnsupportedFeature[] = [];
@@ -325,7 +340,7 @@ export function compareSchema(schema: JsonSchema, inputs: unknown, options: Comp
       ajv: { accepts: ajvAccepts, errors: ajvErrors },
       zod: {
         accepts: zodAccepts,
-        errors: zodAccepts ? [] : zodResult.error.issues.map(({ code, path, message }) => ({ code, path, message }))
+        errors: zodAccepts ? [] : summarizeZodError(zodResult.error)
       },
       agrees: ajvAccepts === zodAccepts
     };
@@ -349,7 +364,9 @@ export function compareSchema(schema: JsonSchema, inputs: unknown, options: Comp
   });
 
   let formatNotices: FormatNotices | undefined = undefined;
+  let formatAnalysis: FormatAnalysis | undefined = undefined;
   if (formatsFound.length > 0) {
+    formatAnalysis = analyzeFormats(schema, { ajvFormatsInstalled: validatorSetup.ajvFormatsLoaded });
     formatNotices = {
       formatsFound,
       ajvFormatsLoaded: validatorSetup.ajvFormatsLoaded,
@@ -367,6 +384,7 @@ export function compareSchema(schema: JsonSchema, inputs: unknown, options: Comp
     results,
     mismatches,
     unsupportedFeatures,
-    formatNotices
+    formatNotices,
+    formatAnalysis
   };
 }

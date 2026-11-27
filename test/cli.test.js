@@ -93,3 +93,56 @@ test("strict flag fails batch compare if a schema has no cases file", async (t) 
     assert.equal(result.status, 2);
     assert.match(result.stderr, /Missing cases file/);
 });
+
+test("generate CLI writes valid cases to stdout or file", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "schema-crosscheck-ts-gen-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const schemaPath = join(dir, "person.json");
+    await writeFile(schemaPath, JSON.stringify({ type: "object", properties: { name: { type: "string" } }, required: ["name"] }));
+    const stdoutRun = run(["generate", schemaPath]);
+    assert.equal(stdoutRun.status, 0);
+    const cases = JSON.parse(stdoutRun.stdout);
+    assert.ok(cases.length > 0);
+
+    const outPath = join(dir, "person.cases.json");
+    const fileRun = run(["generate", schemaPath, "--out", outPath]);
+    assert.equal(fileRun.status, 0);
+    assert.match(fileRun.stdout, /written to/i);
+});
+
+test("compare CLI with --generate auto-generates cases when no cases file is present", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "schema-crosscheck-ts-compare-gen-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const schemaPath = join(dir, "auto.schema.json");
+    await writeFile(schemaPath, JSON.stringify({ type: "string" }));
+    const result = run(["compare", schemaPath, "--generate"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Compared \d+ inputs/);
+});
+
+test("diff CLI detects schema regressions and formats junit and github", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "schema-crosscheck-ts-diff-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const v1Path = join(dir, "v1.json");
+    const v2Path = join(dir, "v2.json");
+    await writeFile(v1Path, JSON.stringify({ type: "object", properties: { email: { type: "string" } } }));
+    await writeFile(v2Path, JSON.stringify({ type: "object", properties: { email: { type: "string", format: "email" } } }));
+
+    const textRes = run(["diff", v1Path, v2Path]);
+    assert.equal(textRes.status, 1);
+    assert.match(textRes.stdout, /REGRESSIONS/);
+
+    const jsonRes = run(["diff", v1Path, v2Path, "--format", "json"]);
+    assert.equal(jsonRes.status, 1);
+    const diffData = JSON.parse(jsonRes.stdout);
+    assert.equal(diffData.hasRegressions, true);
+    assert.ok(diffData.regressionCount > 0);
+
+    const junitRes = run(["diff", v1Path, v2Path, "--format", "junit"]);
+    assert.equal(junitRes.status, 1);
+    assert.match(junitRes.stdout, /<testsuites name="schema-crosscheck-diff"/);
+
+    const ghRes = run(["diff", v1Path, v2Path, "--format", "github"]);
+    assert.equal(ghRes.status, 1);
+    assert.match(ghRes.stdout, /::error file=/);
+});
