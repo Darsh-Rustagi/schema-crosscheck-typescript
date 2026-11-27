@@ -1,6 +1,6 @@
 # schema-crosscheck-typescript
 
-TypeScript version of `schema-crosscheck`: a static JSON Schema scanner and a runner that compares Ajv and Zod 4 validation results for supplied inputs. A finite set of matching results does not prove that validators are equivalent.
+TypeScript version of `schema-crosscheck`: a static JSON Schema scanner, an empirical runner that compares Ajv and Zod 4 validation outcomes, diagnoses the semantic root causes of validation discrepancies, and gates schema migrations in CI pipelines.
 
 ## Requirements and install
 
@@ -9,28 +9,71 @@ Node.js 20 or newer is required.
 ```sh
 npm install
 npm run build
+npm test
 npm link                    # optional: install the CLI locally
 ```
 
-The published package includes compiled ESM JavaScript and TypeScript declarations. Ajv validates the original JSON Schema; Zod's `fromJSONSchema` importer validates the converted schema.
+Install in your project:
+```sh
+npm install --save-dev schema-crosscheck-typescript
+```
+
+Optional peer dependency:
+```sh
+npm install --save-dev ajv-formats # enables full Ajv semantic format validation
+```
+
+The published package includes compiled ESM JavaScript and complete TypeScript declarations (`.d.ts`).
+
+---
 
 ## CLI
 
-Scan a schema file or directory. Hidden directories and `node_modules` are excluded, and `*.cases.json` files are skipped.
+### 1. Scan Schemas for Unsupported Keywords (`check`)
+
+Scan a schema file or directory for keywords not supported by your target validator:
 
 ```sh
-schema-crosscheck-typescript check ./schemas --target Zod --unsupported '$dynamicRef'
+# Human-readable text output
+schema-crosscheck-typescript check ./schemas --target Zod --unsupported '$dynamicRef,$dynamicAnchor'
+
+# Machine-readable JSON output
 schema-crosscheck-typescript check ./schemas --target Zod --unsupported '$dynamicRef' --format json
+
+# CI Formats: JUnit XML or GitHub Actions Workflow Annotations
+schema-crosscheck-typescript check ./schemas --target Zod --unsupported '$dynamicRef' --format junit
+schema-crosscheck-typescript check ./schemas --target Zod --unsupported '$dynamicRef' --format github
 ```
 
-Compare a schema with named inputs from a JSON case file:
+### 2. Compare Validation Outcomes (`compare`)
+
+#### Single Schema Compare
+Compare a schema with a cases file or auto-discover its sibling `.cases.json`:
 
 ```sh
+# Auto-discovers ./schemas/user.cases.json if omitted
+schema-crosscheck-typescript compare ./schemas/user.schema.json
+
+# Explicit schema and cases file
 schema-crosscheck-typescript compare ./schemas/user.schema.json ./schemas/user.cases.json
-schema-crosscheck-typescript compare ./schemas/user.schema.json ./schemas/user.cases.json --format json
+
+# JSON, JUnit XML, or GitHub Actions workflow annotations
+schema-crosscheck-typescript compare ./schemas/user.schema.json --format json
+schema-crosscheck-typescript compare ./schemas/user.schema.json --format junit
+schema-crosscheck-typescript compare ./schemas/user.schema.json --format github
 ```
 
-Case file format:
+#### Batch Directory Compare
+Scan an entire directory of schemas. Pairs `*.schema.json` with matching `*.cases.json` automatically:
+
+```sh
+schema-crosscheck-typescript compare ./schemas
+schema-crosscheck-typescript compare ./schemas --format json
+schema-crosscheck-typescript compare ./schemas --format junit > test-results.xml
+schema-crosscheck-typescript compare ./schemas --strict # error if any schema lacks a cases file
+```
+
+### Case file format:
 
 ```json
 [
@@ -39,39 +82,99 @@ Case file format:
 ]
 ```
 
-Exit codes are `0` when execution succeeds with no warnings or mismatches, `1` when scanner warnings or validation mismatches are found, and `2` for invalid arguments, unreadable or malformed files, schema compilation errors, or conversion failures. JSON output is written to stdout; actionable errors may be written to stderr.
+### Exit codes:
+- `0`: Success (no warnings or mismatches found).
+- `1`: Configured scanner warnings or validation mismatches found.
+- `2`: Execution error (missing files, malformed JSON, schema compilation failure, or `--strict` missing cases).
+
+---
+
+## Discrepancy Diagnostics
+
+When Ajv and Zod produce different validation results on the same input, `schema-crosscheck-typescript` automatically categorizes the root cause:
+
+| Category | Diagnostic Explanation |
+| :--- | :--- |
+| `format-keyword` | Schema defines a `format` (e.g. `email`, `uuid`). Ajv ignores formats by default in v8 without `ajv-formats`, while Zod enforces them. |
+| `additional-properties` | JSON Schema permits additional properties by default unless `additionalProperties: false` is configured, while Zod objects strip or handle them differently. |
+| `optional-vs-nullable` | Fields omitted from `required` are optional in JSON Schema; Zod fields require `.optional()` or `.nullable()`. |
+| `coercion` | Input contains a serialized primitive (e.g. `"123"` instead of `123`). |
+| `type-mismatch` | Validators disagreed on primitive type validation. |
+| `unsupported-feature` | Schema utilizes constructs unsupported by the importer (e.g. `$dynamicRef`). |
+
+---
 
 ## TypeScript API
 
 ```ts
-import { checkSchema, compareSchema } from "schema-crosscheck-typescript";
-import type { JsonSchema, CompareReport } from "schema-crosscheck-typescript";
+import {
+  checkSchema,
+  compareSchema,
+  classifyMismatch,
+  type JsonSchema,
+  type CompareReport,
+  type MismatchResult
+} from "schema-crosscheck-typescript";
 
 const schema: JsonSchema = {
   type: "object",
-  properties: { name: { type: "string" }, age: { type: "integer" } }
+  required: ["name", "email"],
+  properties: {
+    name: { type: "string" },
+    email: { type: "string", format: "email" }
+  }
 };
 
+// 1. Scan schema
 const issues = checkSchema(schema, {
   target: "Zod",
   unsupportedKeywords: ["$dynamicRef"]
 });
 
+// 2. Compare validation
 const report: CompareReport = compareSchema(schema, [
-  { name: "valid", input: { name: "Alex", age: 20 } },
-  { name: "wrong age type", input: { name: "Alex", age: "old" } }
+  { name: "valid user", input: { name: "Alex", email: "alex@example.com" } },
+  { name: "invalid email", input: { name: "Alex", email: "invalid-email" } }
 ]);
-console.log(issues, report.mismatches);
+
+console.log(report.conversionSucceeded); // true
+console.log(report.mismatches);
+// [
+//   {
+//     name: "invalid email",
+//     category: "format-keyword",
+//     explanation: "Schema specifies format(s) [email]. In Ajv v8, formats are ignored unless 'ajv-formats' is loaded...",
+//     ajv: { accepts: true, errors: [] },
+//     zod: { accepts: false, errors: [...] }
+//   }
+// ]
 ```
 
-`checkSchema(schema, options)` accepts object or boolean schemas and traverses schema-valued keywords, including properties, definitions, items, composition branches, and conditionals. Issue locations are JSON Pointers with escaped segments. The caller supplies `unsupportedKeywords` and `target`; a warning is a configured finding, not proof of a validator bug.
+---
 
-`compareSchema(schema, inputs, options)` accepts a non-empty array of raw values or `{ name, input }` cases. It returns the conversion status, counts, per-input Ajv and Zod results and errors, mismatches, and known unsupported-feature notes. Compilation and conversion failures include a stage and message. Invalid API arguments throw `TypeError`.
+## CI / GitHub Actions Integration
 
-## Dialects and limits
+Add schema validation cross-checking directly into your GitHub Actions workflow:
 
-Ajv is selected for draft-07 by default, draft 2019-09 when `$schema` names that dialect, and draft 2020-12 when it names that dialect. Other dialect identifiers are reported as compilation failures. Zod's importer does not implement every JSON Schema feature or semantic detail. Unsupported constructs may be ignored, rejected during conversion, or produce a disagreement. The report identifies `$dynamicRef` and `$dynamicAnchor` as unsupported by the tested Zod importer.
+```yaml
+- name: Cross-check JSON Schemas with Zod
+  run: npx schema-crosscheck-typescript compare ./schemas --format github
+```
 
-The included `dynamic-ref` fixture records a disagreement with Ajv 8.20.0 and Zod 4.5.0: Ajv rejects a string at a recursively referenced numeric `value`, while Zod accepts it. Treat this as observed behavior for those dependency versions and inputs; rerun the fixture after upgrading dependencies.
+Or generate JUnit reports for your CI test dashboard:
 
-The package is distributed under the MIT License; see [LICENSE](LICENSE).
+```yaml
+- name: Run Schema Crosscheck
+  run: npx schema-crosscheck-typescript compare ./schemas --format junit > schema-results.xml
+- name: Publish Test Report
+  uses: mikepenz/action-junit-report@v4
+  if: always()
+  with:
+    report_paths: 'schema-results.xml'
+```
+
+---
+
+## License
+
+Distributed under the MIT License. See [LICENSE](LICENSE).
