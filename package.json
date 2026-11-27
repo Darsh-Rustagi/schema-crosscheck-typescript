@@ -28,7 +28,7 @@
     }
   },
   "bin": {
-    "schema-crosscheck-typescript": "./dist/cli.js"
+    "schema-crosscheck-typescript": "dist/cli.js"
   },
   "files": [
     "dist",
